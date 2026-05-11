@@ -1,134 +1,110 @@
-import pandas as pd
 import plotly.graph_objects as go
+import plotly.express as px
+import plotly.io as pio
 
-# Load data
-df = pd.read_csv('invalidation_data.csv')
+def create_filter_sankey(values, labels=None, title="Filter Flow Diagram"):
+    """
+    Create a Sankey diagram showing flow through filter levels.
 
-# Define the complete pipeline stages in order
-pipeline_stages = [
-    "Initial Eligible Ads",
-    "Page Validation",
-    "Catalog Creation",
-    "Product Set Creation",
-    "Product Item Creation",
-    "Final Success"
-]
+    Args:
+        values: List of numbers representing remaining items at each level
+                e.g., [100, 95, 60, 45, 30]
+        labels: Optional list of labels for each level
+                e.g., ["Initial", "Filter 1", "Filter 2", "Filter 3", "Final"]
+        title: Title for the diagram
 
-# Create nodes list with all stages
-nodes = pipeline_stages.copy()
+    Returns:
+        Plotly figure object
+    """
 
-# Add specific event types as nodes
-event_nodes = df[df['event_type'].notnull()]['event_type'].unique().tolist()
-nodes.extend(event_nodes)
+    if len(values) < 2:
+        raise ValueError("Need at least 2 values to create a flow diagram")
 
-# Create node indices mapping
-node_indices = {node: i for i, node in enumerate(nodes)}
+    # Generate default labels if none provided
+    if labels is None:
+        labels = [f"Level {i}" for i in range(len(values))]
+    elif len(labels) != len(values):
+        raise ValueError("Number of labels must match number of values")
 
-# Create source, target, and value arrays
-sources = []
-targets = []
-values = []
+    # Create source and target lists for the flow
+    source = []
+    target = []
+    flow_values = []
 
-# Get initial count
-initial_count = df[df['stage'] == 'Initial Eligible Ads']['unique_ads_count'].iloc[0]
+    # Calculate flows between consecutive levels
+    for i in range(len(values) - 1):
+        source.append(i)
+        target.append(i + 1)
+        flow_values.append(values[i + 1])  # Flow is the amount that passes through
 
-# Add flow from Initial Eligible Ads to Page Validation
-sources.append(node_indices["Initial Eligible Ads"])
-targets.append(node_indices["Page Validation"])
-values.append(initial_count)
+    # Calculate filtered out amounts (optional - for showing what was filtered)
+    filtered_amounts = []
+    for i in range(len(values) - 1):
+        filtered = values[i] - values[i + 1]
+        if filtered > 0:
+            filtered_amounts.append(filtered)
+            # Add filtered flow to a "Filtered Out" node
+            source.append(i)
+            target.append(len(values))  # Filtered out node
+            flow_values.append(filtered)
 
-# Add flows for page validation failures
-page_failures = df[df['stage'] == 'Page Validation Failures']
-page_failure_count = page_failures['unique_ads_count'].sum()
-if page_failure_count == 0:  # Use count if unique_ads_count is 0
-    page_failure_count = page_failures['count'].sum() / 100  # Estimate unique ads
+    # Create labels with percentages
+    labeled_with_pct = []
+    for i, (label, value) in enumerate(zip(labels, values)):
+        if i == 0:
+            pct = 100.0
+        else:
+            pct = (value / values[0]) * 100
+        labeled_with_pct.append(f"{label}\n({value:,} - {pct:.1f}%)")
 
-# Add flows from Page Validation to failures
-for _, row in page_failures.iterrows():
-    sources.append(node_indices["Page Validation"])
-    targets.append(node_indices[row['event_type']])
-    values.append(row['count'] / 100)  # Estimate unique ads
+    # Add "Filtered Out" to labels if there are filtered amounts
+    if filtered_amounts:
+        total_filtered = sum(filtered_amounts)
+        filtered_pct = (total_filtered / values[0]) * 100
+        all_labels = labeled_with_pct + [f"Filtered Out\n({total_filtered:,} - {filtered_pct:.1f}%)"]
+    else:
+        all_labels = labeled_with_pct
 
-# Add flow from Page Validation to Catalog Creation
-catalog_flow = initial_count - page_failure_count
-sources.append(node_indices["Page Validation"])
-targets.append(node_indices["Catalog Creation"])
-values.append(max(0, catalog_flow))
+    # Create color scheme
+    colors = px.colors.qualitative.Set3[:len(all_labels)]
 
-# Add flows for catalog successes
-catalog_successes = df[(df['stage'] == 'Successes') & (df['event_type'].notna()) & (df['event_type'].str.contains('CATALOG'))]
-for _, row in catalog_successes.iterrows():
-    sources.append(node_indices["Catalog Creation"])
-    targets.append(node_indices[row['event_type']])
-    values.append(row['count'])
+    # Create the Sankey diagram
+    fig = go.Figure(data=[go.Sankey(
+        node=dict(
+            pad=15,
+            thickness=20,
+            line=dict(color="black", width=0.5),
+            label=all_labels,
+            color=colors
+        ),
+        link=dict(
+            source=source,
+            target=target,
+            value=flow_values,
+            color=['rgba(70, 130, 180, 0.6)' if t != len(values) else 'rgba(255, 99, 71, 0.6)'
+                   for t in target]  # Different color for filtered out flows
+        )
+    )])
 
-# Add flow from Catalog Creation to Product Set Creation
-sources.append(node_indices["Catalog Creation"])
-targets.append(node_indices["Product Set Creation"])
-values.append(catalog_flow)
-
-# Add flows for product set failures
-product_set_failures = df[df['stage'] == 'Product Set Failures']
-for _, row in product_set_failures.iterrows():
-    sources.append(node_indices["Product Set Creation"])
-    targets.append(node_indices[row['event_type']])
-    values.append(row['unique_ads_count'])
-
-# Add flows for product set successes
-product_set_successes = df[(df['stage'] == 'Successes') & (df['event_type'].notna()) & (df['event_type'].str.contains('PRODUCT_SET'))]
-for _, row in product_set_successes.iterrows():
-    sources.append(node_indices["Product Set Creation"])
-    targets.append(node_indices[row['event_type']])
-    values.append(row['unique_ads_count'])
-
-# Add flow from Product Set Creation to Product Item Creation
-product_set_success_count = product_set_successes['unique_ads_count'].sum()
-sources.append(node_indices["Product Set Creation"])
-targets.append(node_indices["Product Item Creation"])
-values.append(product_set_success_count)
-
-# Add flows for product item failures
-product_item_failures = df[df['stage'] == 'Product Item Failures']
-for _, row in product_item_failures.iterrows():
-    sources.append(node_indices["Product Item Creation"])
-    targets.append(node_indices[row['event_type']])
-    values.append(row['unique_ads_count'])
-
-# Add flows for product item successes
-product_item_successes = df[(df['stage'] == 'Successes') & (df['event_type'].notna()) & (df['event_type'].str.contains('PRODUCT_ITEM'))]
-for _, row in product_item_successes.iterrows():
-    sources.append(node_indices["Product Item Creation"])
-    targets.append(node_indices[row['event_type']])
-    values.append(row['unique_ads_count'])
-
-# Add flow to Final Success
-product_item_success_count = product_item_successes['unique_ads_count'].sum()
-sources.append(node_indices["Product Item Creation"])
-targets.append(node_indices["Final Success"])
-values.append(product_item_success_count)
-
-# Create the Sankey diagram
-fig = go.Figure(data=[go.Sankey(
-    node = dict(
-        pad = 15,
-        thickness = 20,
-        line = dict(color = "black", width = 0.5),
-        label = nodes,
-        color = "blue"
-    ),
-    link = dict(
-        source = sources,
-        target = targets,
-        value = values
+    fig.update_layout(
+        title_text=title,
+        font_size=10,
+        height=600,
+        width=1200
     )
-)])
 
-fig.update_layout(
-    title_text="Multi-Photo Ad Catalog Ingestion Pipeline Flow",
-    font_size=10,
-    height=800,
-    width=1200
-)
+    return fig
 
-fig.show()
-fig.write_html("multiphoto_ad_pipeline_sankey.html")
+def save_sankey_png(fig, filename):
+    """Save Sankey diagram as PNG file"""
+    pio.write_image(fig, filename, format='png', width=1200, height=600, scale=2)
+
+# Example usage
+# Data from the output
+values = [2665620, 801637, 159956, 159956, 42223, 42223]
+labels = ["Base Population", "Campaigns (campaign_destination_type)", "PRODUCT_TYPES (MULTI_PHOTO + PHOTO_ALBUM)",
+          "Page ID Filtered", "Business ID Filtered", "Object ID Filtered"]
+
+fig1 = create_filter_sankey(values, labels, "Multi Photo Album Filter Flow")
+save_sankey_png(fig1, "mp-sankey-filtering.png")
+print("Saved: data_processing_pipeline.png")
